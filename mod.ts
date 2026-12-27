@@ -19,6 +19,8 @@ export const DEFAULT_BASE_URL = "https://api.best-tempmail.com/v1";
 
 const MAX_SERVER_WAIT = 50;
 const POLL_INTERVAL_MS = 2000;
+const DEFAULT_BACKOFF = 5; // seconds, when a 429 inside a wait gives no Retry-After
+const MAX_BACKOFF = 30; // a longer Retry-After is a real limit: throw it
 
 /** Base class of every error this library throws. */
 export class TempMailError extends Error {
@@ -365,23 +367,36 @@ export class TempMailClient {
     const start = performance.now();
     const deadline = start + timeout * 1000;
 
-    const first = await this.#call<{ messages?: MessageSummary[] }>("GET", `${path}/messages`, q);
-    if (first.messages?.length) return first.messages[0];
+    // A short 429 inside a wait (for example too many waits open on one key)
+    // means "try again in a moment", not "give up". Longer limits still throw.
+    // Resolves to undefined after pausing when the server said it is busy.
+    const attempt = async <T>(p: string, query: [string, string][]): Promise<T | undefined> => {
+      try {
+        return await this.#call<T>("GET", p, query);
+      } catch (e) {
+        const pause = e instanceof ApiError ? (e.retryAfter ?? DEFAULT_BACKOFF) : Infinity;
+        if (!(e instanceof ApiError) || e.status !== 429 || pause > MAX_BACKOFF) throw e;
+        const left = deadline - performance.now();
+        if (left > 0) await sleep(Math.min(left, pause * 1000));
+        return undefined;
+      }
+    };
+
+    const first = await attempt<{ messages?: MessageSummary[] }>(`${path}/messages`, q);
+    if (first?.messages?.length) return first.messages[0];
 
     while (performance.now() < deadline) {
       const left = deadline - performance.now();
       if (filtered) {
         await sleep(Math.min(left, POLL_INTERVAL_MS));
-        const page = await this.#call<{ messages?: MessageSummary[] }>("GET", `${path}/messages`, q);
-        if (page.messages?.length) return page.messages[0];
+        const page = await attempt<{ messages?: MessageSummary[] }>(`${path}/messages`, q);
+        if (page?.messages?.length) return page.messages[0];
       } else {
         const secs = Math.max(1, Math.min(MAX_SERVER_WAIT, Math.ceil(left / 1000)));
-        const w = await this.#call<{ message?: MessageSummary | null; timed_out?: boolean }>(
-          "GET",
-          `${path}/wait`,
-          [["timeout", String(secs)]],
-        );
-        if (w.timed_out !== true && w.message && typeof w.message === "object") return w.message;
+        const w = await attempt<{ message?: MessageSummary | null; timed_out?: boolean }>(`${path}/wait`, [
+          ["timeout", String(secs)],
+        ]);
+        if (w && w.timed_out !== true && w.message && typeof w.message === "object") return w.message;
       }
     }
     const waited = ((performance.now() - start) / 1000).toFixed(1);

@@ -218,6 +218,30 @@ Deno.test("honours the timeout across several long polls", async () => {
   if ((await waited()) < 2) throw new Error("expected more than one long poll");
 });
 
+Deno.test("a short 429 during a wait pauses and keeps waiting; a long one throws", async () => {
+  await reset(
+    route(
+      "GET",
+      "/wait",
+      { status: 429, json: { error: "Too many concurrent wait requests." }, headers: { "Retry-After": "1" } },
+      { status: 200, json: { message: summary } },
+    ),
+    route("GET", "/messages", listing()),
+  );
+  let t = performance.now();
+  eq((await c.waitForMessage(ADDR, { timeout: 10 })).id, "m1");
+  if (performance.now() - t < 900) throw new Error("did not pause");
+  eq(await waited(), 2, "/wait calls");
+  await reset(
+    route("GET", "/wait", { status: 429, json: { error: "Daily limit reached." }, headers: { "Retry-After": "3600" } }),
+    route("GET", "/messages", listing()),
+  );
+  t = performance.now();
+  const e = await rejects(() => c.waitForMessage(ADDR, { timeout: 10 }), ApiError);
+  eq(e.status, 429);
+  if (performance.now() - t >= 2000) throw new Error("should not have waited");
+});
+
 Deno.test("waitForCode throws when no code could be extracted", async () => {
   await reset(
     route("GET", "/otp", { status: 200, json: { message_id: "m1", code: null, confidence: "none" } }),
