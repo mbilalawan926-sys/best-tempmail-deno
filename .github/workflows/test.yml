@@ -1,0 +1,52 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  mocked:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: deno fmt --check
+      - run: deno lint
+      - run: deno check mod.ts examples/live_check.ts
+      - name: tests against the mock API
+        shell: bash
+        run: |
+          python tests/mock_server.py 8765 &
+          sleep 2
+          deno test --allow-net --allow-env tests/
+      - run: deno publish --dry-run
+
+  live:
+    name: live API
+    runs-on: ubuntu-latest
+    if: github.event_name != 'pull_request'
+    steps:
+      - uses: actions/checkout@v5
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+      - name: the secret must be present
+        env:
+          BTM_API_KEY: ${{ secrets.BEST_TEMPMAIL_KEY }}
+        run: |
+          if [ -z "$BTM_API_KEY" ]; then echo "::error::BEST_TEMPMAIL_KEY is not set on this repository."; exit 1; fi
+      - name: live check
+        env:
+          BTM_API_KEY: ${{ secrets.BEST_TEMPMAIL_KEY }}
+        run: deno run --allow-net --allow-env examples/live_check.ts
